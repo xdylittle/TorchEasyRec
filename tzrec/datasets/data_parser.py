@@ -31,6 +31,7 @@ from tzrec.acc.utils import (
     use_distributed_embedding,
 )
 from tzrec.constant import Mode
+from tzrec.datasets.loader_buffers import SparseBufferPool
 from tzrec.datasets.utils import (
     CAND_POS_LENGTHS,
     HARD_NEG_INDICES,
@@ -148,6 +149,7 @@ class DataParser:
         sampler_type: Optional[str] = None,
     ) -> None:
         self._features = features
+        self.sparse_pool: Optional[SparseBufferPool] = None
         self._is_input_tile_enabled = is_input_tile()
         self._is_input_tile_emb_enabled = is_input_tile_emb()
         self._is_input_tile_3_online_enabled = is_input_tile_3_online()
@@ -489,14 +491,27 @@ class DataParser:
         }
         fg_output, status = self._fg_handler.process_arrow(input_data_fg)
         assert status.ok(), status.message()
+        pool = self.sparse_pool
+        direct = (
+            pool is not None
+            and pool.direct
+            and self._fg_mode == FgMode.FG_DAG
+            and not self._is_input_tile_enabled
+            and not self._is_input_tile_emb_enabled
+        )
+        arrays: Dict[str, npt.NDArray] = {}
         for feature in self._features:
             if feature.stub_type:
                 continue
             feat_name = feature.name
             feat_data = fg_output[self._to_pyfg_feat_name(feat_name)]
+            if feature.is_sparse:
+                if direct:
+                    arrays[feat_name] = feat_data.np_values
+                else:
+                    output_data[f"{feat_name}.values"] = _to_tensor(feat_data.np_values)
             if feature.is_sequence:
                 if feature.is_sparse:
-                    output_data[f"{feat_name}.values"] = _to_tensor(feat_data.np_values)
                     feat_lengths = feat_data.np_lengths
                     if pad_to_max_bs:
                         feat_lengths = np.pad(
@@ -523,7 +538,6 @@ class DataParser:
                     output_data[f"{feat_name}.lengths"] = _to_tensor(feat_lengths)
             else:
                 if feature.is_sparse:
-                    output_data[f"{feat_name}.values"] = _to_tensor(feat_data.np_values)
                     feat_lengths = feat_data.np_lengths
                     if pad_to_max_bs:
                         feat_lengths = np.pad(
@@ -542,6 +556,24 @@ class DataParser:
                             ((0, max_batch_size - len(dense_values)), (0, 0)),
                         )
                     output_data[f"{feat_name}.values"] = _to_tensor(dense_values)
+
+        if arrays and pool is not None:
+            for group, keys in self.sparse_keys.items():
+                if (
+                    self.has_weight_keys[group]
+                    or group in self._weighted_sequence_groups
+                ):
+                    continue
+                if not all(k in arrays for k in keys):
+                    continue
+                views = pool.pack_arrays(group, [arrays[k] for k in keys])
+                if views is not None:
+                    for key, view in zip(keys, views):
+                        output_data[f"{key}.values"] = view
+                        del arrays[key]
+                    break
+            for name, array in arrays.items():
+                output_data[f"{name}.values"] = _to_tensor(array)
 
     def _find_tile_keys(self) -> Optional[Tuple[str, str]]:
         """Identify candidate and user tensor keys for backed tile-size inference."""
@@ -775,9 +807,19 @@ class DataParser:
         result = {}
         split = len(keys) - len(weights)
         if split:
+            if (
+                self.sparse_pool is not None
+                and not self._is_input_tile_enabled
+                and not self._is_input_tile_emb_enabled
+                and not suffix
+                and not weights
+            ):
+                ids = self.sparse_pool.join(dg, values)
+            else:
+                ids = torch.cat(values[:split])
             result[dg + suffix] = KeyedJaggedTensor(
                 keys=keys[:split],
-                values=torch.cat(values[:split]),
+                values=ids,
                 lengths=torch.cat(lengths[:split]),
                 stride=lengths[0].size(0),
                 length_per_key=[x.numel() for x in values[:split]],

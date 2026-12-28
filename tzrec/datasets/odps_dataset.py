@@ -249,6 +249,17 @@ def _storage_debug_info(client: StorageApiArrowClient, **req_fields: Any) -> str
     return ", ".join(f"{k}={v}" for k, v in parts.items())
 
 
+class _SerialArrowReader(ArrowReader):
+    """Disable threading for this IPC stream without changing global Arrow options."""
+
+    def _read_next_batch(self) -> Optional[pa.RecordBatch]:
+        """Keep PyODPS lazy initialization and end-of-stream handling."""
+        if self._arrow_stream is None:
+            options = pa.ipc.IpcReadOptions(use_threads=False)
+            self._arrow_stream = pa.ipc.open_stream(self._reader, options=options)
+        return super()._read_next_batch()
+
+
 def _read_rows_arrow_with_retry(
     client: StorageApiArrowClient,
     read_req: ReadRowsRequest,
@@ -266,7 +277,16 @@ def _read_rows_arrow_with_retry(
     retry_cnt = 0
     while True:
         try:
-            reader = client.read_rows_arrow(read_req)
+            if (
+                os.getenv("TZREC_ODPS_SERIAL_IPC") == "1"
+                and isinstance(client, StorageApiArrowClient)
+                and isinstance(read_req, ReadRowsRequest)
+                and getattr(client.read_rows_arrow, "__func__", None)
+                is StorageApiArrowClient.read_rows_arrow
+            ):
+                reader = _SerialArrowReader(client.read_rows_stream(read_req))
+            else:
+                reader = client.read_rows_arrow(read_req)
         except ODPSError as e:
             if retry_cnt >= max_retry_count:
                 logger.error(
